@@ -357,6 +357,138 @@ class EasingCurve:
         self.keyframes = remaining
         self.recompute_tangents()
 
+    def reverse_horizontal(self) -> None:
+        """Mirror the curve horizontally (e.g. EaseIn <-> EaseOut)."""
+        if len(self.keyframes) < 2:
+            return
+        t0 = self.start_time
+        t1 = self.end_time
+        v0 = self.keyframes[0].value
+        v1 = self.keyframes[-1].value
+        new_kfs: List[Keyframe] = []
+        for k in reversed(self.keyframes):
+            nk = k.clone()
+            nk.time = t0 + (t1 - k.time)
+            nk.value = v0 + (v1 - k.value)
+            # Swap in/out handles and flip both axes
+            old_in_x, old_in_y = k.in_x, k.in_y
+            old_out_x, old_out_y = k.out_x, k.out_y
+            nk.in_x = -old_out_x
+            nk.in_y = -old_out_y
+            nk.out_x = -old_in_x
+            nk.out_y = -old_in_y
+            new_kfs.append(nk)
+        self.keyframes = new_kfs
+        self.sort_keyframes()
+        self.recompute_tangents()
+
+    def invert_vertical(self) -> None:
+        """Invert curve values vertically around [min, max] (or [0, 1])."""
+        if not self.keyframes:
+            return
+        min_v = min(0.0, min(k.value for k in self.keyframes))
+        max_v = max(1.0, max(k.value for k in self.keyframes))
+        for k in self.keyframes:
+            k.value = min_v + (max_v - k.value)
+            k.in_y = -k.in_y
+            k.out_y = -k.out_y
+        self.recompute_tangents()
+
+    def normalize_values(self) -> None:
+        """Normalize curve value range to [0.0, 1.0]."""
+        if not self.keyframes:
+            return
+        _, _, min_v, max_v = self.get_bounds()
+        span = max_v - min_v
+        if span < 1e-6:
+            return
+        for k in self.keyframes:
+            k.value = (k.value - min_v) / span
+            k.in_y /= span
+            k.out_y /= span
+        self.recompute_tangents()
+
+    def scale_keyframes(
+        self,
+        indices: List[int],
+        scale_t: float,
+        scale_v: float,
+        pivot_t: Optional[float] = None,
+        pivot_v: Optional[float] = None,
+    ) -> None:
+        """Scale selected keyframes (and their handles) around a pivot."""
+        valid = [i for i in indices if 0 <= i < len(self.keyframes)]
+        if len(valid) < 2:
+            return
+        kfs = [self.keyframes[i] for i in valid]
+        if pivot_t is None:
+            pivot_t = 0.5 * (min(k.time for k in kfs) + max(k.time for k in kfs))
+        if pivot_v is None:
+            pivot_v = 0.5 * (min(k.value for k in kfs) + max(k.value for k in kfs))
+        for k in kfs:
+            k.time = pivot_t + (k.time - pivot_t) * scale_t
+            k.value = pivot_v + (k.value - pivot_v) * scale_v
+            k.in_x *= scale_t
+            k.out_x *= scale_t
+            k.in_y *= scale_v
+            k.out_y *= scale_v
+        self.sort_keyframes()
+        self.recompute_tangents()
+
+    def repeat_curve(self, count: int = 2, pingpong: bool = False) -> None:
+        """Repeat the current curve `count` times within [start_time, end_time]."""
+        count = max(2, min(20, int(count)))
+        if len(self.keyframes) < 2:
+            return
+        t0 = self.start_time
+        t1 = self.end_time
+        span = max(t1 - t0, 1e-4)
+        seg_span = span / float(count)
+        orig = [k.clone() for k in self.keyframes]
+
+        new_kfs: List[Keyframe] = []
+        for rep in range(count):
+            rev = pingpong and (rep % 2 == 1)
+            src = list(reversed(orig)) if rev else orig
+            start_idx = 0 if rep == 0 else 1
+            for j in range(start_idx, len(src)):
+                k = src[j]
+                norm_t = (t1 - k.time) / span if rev else (k.time - t0) / span
+                nt = t0 + rep * seg_span + norm_t * seg_span
+                nk = k.clone()
+                nk.time = nt
+                if rev:
+                    nk.in_x = -k.out_x / count
+                    nk.in_y = k.out_y
+                    nk.out_x = -k.in_x / count
+                    nk.out_y = k.in_y
+                else:
+                    nk.in_x = k.in_x / count
+                    nk.out_x = k.out_x / count
+                if j == 0 and rep > 0:
+                    nk.broken = True
+                new_kfs.append(nk)
+
+        self.keyframes = new_kfs
+        self.sort_keyframes()
+        self.recompute_tangents()
+
+    def offset_keyframes(self, indices: List[int], dt: float, dv: float) -> None:
+        """Offset time and value of selected keyframes by (dt, dv)."""
+        for i in indices:
+            if 0 <= i < len(self.keyframes):
+                self.keyframes[i].time += dt
+                self.keyframes[i].value += dv
+        self.sort_keyframes()
+        self.recompute_tangents()
+
+    def align_keyframes_value(self, indices: List[int], target_value: float) -> None:
+        """Set all selected keyframes to the same value."""
+        for i in indices:
+            if 0 <= i < len(self.keyframes):
+                self.keyframes[i].value = target_value
+        self.recompute_tangents()
+
     def evaluate(self, t: float) -> float:
         """Evaluate the curve at time `t`."""
         n = len(self.keyframes)

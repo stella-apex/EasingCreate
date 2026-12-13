@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Set, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -45,6 +45,7 @@ class GraphEditorWidget(QWidget):
     selectionChanged = Signal(list)  # list of selected keyframe indices
     aboutToModify = Signal()         # emitted once before a drag / edit for Undo
     playheadScrubbed = Signal(float) # emitted when user scrubs the top ruler
+    contextMenuRequested = Signal(QPoint, float, float)  # (global_pos, world_t, world_v)
 
     MARGIN_LEFT = 52
     MARGIN_TOP = 28
@@ -61,6 +62,9 @@ class GraphEditorWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.curve: EasingCurve = EasingCurve()
+        self.ghost_curve: Optional[EasingCurve] = None
+        self.overlay_curves: List[Tuple[str, EasingCurve, QColor]] = []
+        self.show_overlays: bool = False
         self.selected_indices: Set[int] = set()
 
         # Viewport bounds in world space (Time, Value)
@@ -72,24 +76,55 @@ class GraphEditorWidget(QWidget):
         # Options
         self.grid_snap: bool = False
         self.snap_step: float = 0.05
+        self.lock_endpoints: bool = False
+        self.display_as_frames: bool = False
+        self.display_total_frames: int = 60
         self.show_velocity: bool = False
         self.show_all_handles: bool = False
         self.playhead_t: float = 0.0
         self.show_playhead: bool = True
 
         # Interaction state
-        self._mode: str = "none"  # none | pan | zoom | drag_key | drag_handle | marquee | scrub
+        self._mode: str = "none"  # none | pan | zoom | drag_key | drag_handle | scale_region | marquee | scrub
         self._last_mouse: QPointF = QPointF()
         self._drag_start_mouse: QPointF = QPointF()
         self._drag_start_world: QPointF = QPointF()
         self._drag_orig_keys: List[Tuple[int, float, float]] = []
+        self._drag_scale_orig: List[Tuple[int, Keyframe]] = []
+        self._active_scale_grip: Optional[str] = None  # 'left' | 'right' | 'top' | 'bottom'
+        self._scale_bounds: Optional[Tuple[float, float, float, float]] = None
         self._active_handle: Optional[Tuple[int, bool]] = None  # (kf_index, is_out)
         self._marquee_rect: Optional[QRectF] = None
         self._hover_key: Optional[int] = None
         self._hover_handle: Optional[Tuple[int, bool]] = None
+        self._hover_grip: Optional[str] = None
         self._cursor_world: Optional[Tuple[float, float]] = None
+        self._cursor_screen: Optional[QPointF] = None
+        self._drag_tooltip: Optional[str] = None
         self._modified_in_drag: bool = False
         self._axis_lock: Optional[str] = None  # None | 'x' | 'y'
+
+    def set_ghost_curve(self, curve: Optional[EasingCurve]) -> None:
+        self.ghost_curve = curve.clone() if curve is not None else None
+        self.update()
+
+    def set_overlay_curves(self, curves: List[Tuple[str, EasingCurve]]) -> None:
+        palette = [
+            QColor(86, 200, 255, 130),
+            QColor(224, 108, 159, 130),
+            QColor(162, 155, 254, 130),
+            QColor(255, 213, 79, 130),
+            QColor(255, 138, 101, 130),
+        ]
+        self.overlay_curves = [
+            (name, c, palette[i % len(palette)]) for i, (name, c) in enumerate(curves)
+        ]
+        self.update()
+
+    def _is_endpoint_locked(self, idx: int) -> bool:
+        if not self.lock_endpoints:
+            return False
+        return idx == 0 or idx == len(self.curve.keyframes) - 1
 
     # ------------------------------------------------------------------
     # Public API
@@ -202,6 +237,37 @@ class GraphEditorWidget(QWidget):
                 best = idx
         return best
 
+    def _selection_region_grips(self) -> Optional[Tuple[QRectF, dict]]:
+        """Return screen bounding rect and 4 scale grip points when >=2 keyframes are selected."""
+        valid = [i for i in self.selected_indices if 0 <= i < len(self.curve.keyframes)]
+        if len(valid) < 2:
+            return None
+        kfs = [self.curve.keyframes[i] for i in valid]
+        min_t = min(k.time for k in kfs)
+        max_t = max(k.time for k in kfs)
+        min_v = min(k.value for k in kfs)
+        max_v = max(k.value for k in kfs)
+        p_tl = self.world_to_screen(min_t, max_v)
+        p_br = self.world_to_screen(max_t, min_v)
+        rect = QRectF(p_tl, p_br).normalized().adjusted(-12, -12, 12, 12)
+        grips = {
+            "left": QPointF(rect.left(), rect.center().y()),
+            "right": QPointF(rect.right(), rect.center().y()),
+            "top": QPointF(rect.center().x(), rect.top()),
+            "bottom": QPointF(rect.center().x(), rect.bottom()),
+        }
+        return rect, grips
+
+    def _hit_test_scale_grip(self, pos: QPointF) -> Optional[str]:
+        res = self._selection_region_grips()
+        if res is None:
+            return None
+        _, grips = res
+        for name, gp in grips.items():
+            if math.hypot(pos.x() - gp.x(), pos.y() - gp.y()) <= 8.0:
+                return name
+        return None
+
     # ------------------------------------------------------------------
     # Painting
     # ------------------------------------------------------------------
@@ -221,6 +287,14 @@ class GraphEditorWidget(QWidget):
         self._draw_grid(painter, plot)
         self._draw_unit_box(painter)
 
+        # 2.4 Optional Multi-Curve Overlays
+        if self.show_overlays and self.overlay_curves:
+            self._draw_overlay_curves(painter)
+
+        # 2.5 Ghost comparison curve (Maya Buffer Curve)
+        if self.ghost_curve is not None:
+            self._draw_ghost_curve(painter)
+
         # 3. Optional Velocity Curve
         if self.show_velocity:
             self._draw_velocity_curve(painter, plot)
@@ -232,7 +306,8 @@ class GraphEditorWidget(QWidget):
         if self.show_playhead:
             self._draw_playhead(painter, plot)
 
-        # 6. Tangent Handles & Keyframes
+        # 6. Region scale box, Tangent Handles & Keyframes
+        self._draw_region_scale_box(painter)
         self._draw_handles(painter)
         self._draw_keyframes(painter)
 
@@ -241,6 +316,10 @@ class GraphEditorWidget(QWidget):
             painter.setPen(QPen(QColor("#52a8ff"), 1.0, Qt.PenStyle.DashLine))
             painter.setBrush(QColor(82, 168, 255, 40))
             painter.drawRect(self._marquee_rect)
+
+        # 7.5 Floating drag tooltip
+        if self._drag_tooltip and self._cursor_screen is not None:
+            self._draw_drag_tooltip(painter, plot, self._cursor_screen, self._drag_tooltip)
 
         painter.restore()
 
@@ -446,11 +525,95 @@ class GraphEditorWidget(QWidget):
                 else:
                     painter.drawRect(QRectF(hp.x() - r, hp.y() - r, r * 2, r * 2))
 
+    def _draw_overlay_curves(self, painter: QPainter) -> None:
+        font = QFont("Segoe UI", 8)
+        painter.setFont(font)
+        for name, c, color in self.overlay_curves:
+            if len(c.keyframes) < 2:
+                continue
+            t0, t1 = c.start_time, c.end_time
+            dt = t1 - t0
+            if dt <= 1e-7:
+                continue
+            steps = 140
+            path = QPainterPath()
+            last_pt = QPointF()
+            for i in range(steps + 1):
+                t = t0 + dt * (i / steps)
+                pt = self.world_to_screen(t, c.evaluate(t))
+                if i == 0:
+                    path.moveTo(pt)
+                else:
+                    path.lineTo(pt)
+                last_pt = pt
+            painter.setPen(QPen(color, 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.setPen(color.lighter(120))
+            painter.drawText(QPointF(last_pt.x() + 5, last_pt.y() + 3), name)
+
+    def _draw_ghost_curve(self, painter: QPainter) -> None:
+        if self.ghost_curve is None or len(self.ghost_curve.keyframes) < 2:
+            return
+        t0 = self.ghost_curve.start_time
+        t1 = self.ghost_curve.end_time
+        dt = t1 - t0
+        if dt <= 1e-7:
+            return
+        steps = 180
+        path = QPainterPath()
+        for i in range(steps + 1):
+            t = t0 + dt * (i / steps)
+            pt = self.world_to_screen(t, self.ghost_curve.evaluate(t))
+            if i == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+        pen = QPen(QColor(255, 171, 64, 145), 1.8, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+    def _draw_region_scale_box(self, painter: QPainter) -> None:
+        res = self._selection_region_grips()
+        if res is None:
+            return
+        rect, grips = res
+        painter.setPen(QPen(QColor(82, 168, 255, 140), 1.0, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect)
+        for name, gp in grips.items():
+            hot = self._hover_grip == name or self._active_scale_grip == name
+            r = 4.5 if hot else 3.5
+            painter.setBrush(QColor("#ffffff") if hot else QColor("#52a8ff"))
+            painter.setPen(QPen(QColor("#111316"), 1.0))
+            painter.drawRect(QRectF(gp.x() - r, gp.y() - r, r * 2, r * 2))
+
+    def _draw_drag_tooltip(self, painter: QPainter, plot: QRectF, pos: QPointF, text: str) -> None:
+        font = QFont("Consolas", 8)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(text) + 14
+        th = fm.height() + 8
+        tx = pos.x() + 14
+        ty = pos.y() - th - 10
+        if tx + tw > plot.right() - 4:
+            tx = pos.x() - tw - 12
+        if ty < plot.top() + 4:
+            ty = pos.y() + 16
+        box = QRectF(tx, ty, tw, th)
+        painter.setBrush(QColor(18, 22, 28, 225))
+        painter.setPen(QPen(QColor("#58a6ff"), 1.0))
+        painter.drawRoundedRect(box, 3, 3)
+        painter.setPen(QColor("#f0f6fc"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
     def _draw_keyframes(self, painter: QPainter) -> None:
         for idx, k in enumerate(self.curve.keyframes):
             p = self.world_to_screen(k.time, k.value)
             selected = idx in self.selected_indices
             hovered = idx == self._hover_key
+            locked = self._is_endpoint_locked(idx)
 
             size = 5.5 if (selected or hovered) else 4.2
             if selected:
@@ -461,7 +624,7 @@ class GraphEditorWidget(QWidget):
                 border = QColor("#ffffff")
             else:
                 fill = QColor("#232629")
-                border = QColor("#4cd964")
+                border = QColor("#ff6b6b") if locked else QColor("#4cd964")
 
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.6))
@@ -478,11 +641,16 @@ class GraphEditorWidget(QWidget):
                 diamond.closeSubpath()
                 painter.drawPath(diamond)
 
+            if locked:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#ff6b6b"), 1.1))
+                painter.drawRect(QRectF(p.x() - size - 3, p.y() - size - 3, (size + 3) * 2, (size + 3) * 2))
+
     def _draw_rulers(self, painter: QPainter, plot: QRectF) -> None:
         font = QFont("Segoe UI", 8)
         painter.setFont(font)
 
-        # Top ruler (Time)
+        # Top ruler (Time or Frames)
         top_rect = QRectF(plot.left(), 0, plot.width(), self.MARGIN_TOP)
         painter.fillRect(top_rect, QColor("#1e2125"))
 
@@ -494,10 +662,16 @@ class GraphEditorWidget(QWidget):
             x = self.world_to_screen(t, 0.0).x()
             if plot.left() - 2 <= x <= plot.right() + 2:
                 painter.drawLine(QPointF(x, self.MARGIN_TOP - 6), QPointF(x, self.MARGIN_TOP))
-                label = f"{t:.2f}".rstrip("0").rstrip(".")
-                if label == "-0":
-                    label = "0"
-                painter.drawText(QRectF(x - 24, 2, 48, 18), Qt.AlignmentFlag.AlignCenter, label)
+                if self.display_as_frames:
+                    fr = t * self.display_total_frames
+                    label = f"{fr:.1f}".rstrip("0").rstrip(".") + "F"
+                    if label == "-0F":
+                        label = "0F"
+                else:
+                    label = f"{t:.2f}".rstrip("0").rstrip(".")
+                    if label == "-0":
+                        label = "0"
+                painter.drawText(QRectF(x - 26, 2, 52, 18), Qt.AlignmentFlag.AlignCenter, label)
             t += step_t
 
         # Playhead marker on top ruler
@@ -543,12 +717,18 @@ class GraphEditorWidget(QWidget):
             return
         ct, cv = self._cursor_world
         eval_v = self.curve.evaluate(ct)
-        text = f"時間: {ct:.3f}   値: {cv:.3f}   カーブ値: {eval_v:.3f}"
+        if self.display_as_frames:
+            fr = ct * self.display_total_frames
+            text = f"時間: {ct:.3f} ({fr:.1f}F)   値: {cv:.3f}   カーブ値: {eval_v:.3f}"
+        else:
+            text = f"時間: {ct:.3f}   値: {cv:.3f}   カーブ値: {eval_v:.3f}"
         if self.grid_snap:
-            text += f"   [スナップ {self.snap_step}]"
+            text += f"   [スナップ {self.snap_step:.4g}]"
+        if self.lock_endpoints:
+            text += "   [端点ロック]"
         font = QFont("Yu Gothic UI", 8)
         painter.setFont(font)
-        hud_rect = QRectF(plot.left() + 8, plot.bottom() - 24, 380, 18)
+        hud_rect = QRectF(plot.left() + 8, plot.bottom() - 24, 480, 18)
         painter.fillRect(hud_rect, QColor(20, 22, 26, 175))
         painter.setPen(QColor("#b8c2d0"))
         painter.drawText(hud_rect.adjusted(6, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter, text)
@@ -577,6 +757,18 @@ class GraphEditorWidget(QWidget):
             self._mode = "zoom"
             self._drag_start_world = QPointF(*self.screen_to_world(pos))
             self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return
+
+        # Plain right-click -> select hit key (if any) and emit context menu request
+        if btn == Qt.MouseButton.RightButton and not (mods & Qt.KeyboardModifier.AltModifier):
+            if plot.contains(pos):
+                hit_k = self._hit_test_key(pos)
+                if hit_k is not None and hit_k not in self.selected_indices:
+                    self.selected_indices = {hit_k}
+                    self.selectionChanged.emit(sorted(self.selected_indices))
+                    self.update()
+                wt, wv = self.screen_to_world(pos)
+                self.contextMenuRequested.emit(event.globalPosition().toPoint(), wt, wv)
             return
 
         # Scrub top ruler
@@ -617,6 +809,24 @@ class GraphEditorWidget(QWidget):
             self.update()
             return
 
+        # 1.5 Hit test region scale grips (when >=2 keys selected)
+        hit_g = self._hit_test_scale_grip(pos)
+        if hit_g is not None:
+            valid = sorted(i for i in self.selected_indices if 0 <= i < len(self.curve.keyframes) and not self._is_endpoint_locked(i))
+            if len(valid) >= 2:
+                self._mode = "scale_region"
+                self._active_scale_grip = hit_g
+                self._drag_scale_orig = [(i, self.curve.keyframes[i].clone()) for i in valid]
+                min_t = min(k.time for _, k in self._drag_scale_orig)
+                max_t = max(k.time for _, k in self._drag_scale_orig)
+                min_v = min(k.value for _, k in self._drag_scale_orig)
+                max_v = max(k.value for _, k in self._drag_scale_orig)
+                self._scale_bounds = (min_t, max_t, min_v, max_v)
+                self.aboutToModify.emit()
+                self._modified_in_drag = True
+                self.update()
+                return
+
         # 2. Hit test keyframes
         hit_k = self._hit_test_key(pos)
         if hit_k is not None:
@@ -635,6 +845,7 @@ class GraphEditorWidget(QWidget):
             self._drag_orig_keys = [
                 (i, self.curve.keyframes[i].time, self.curve.keyframes[i].value)
                 for i in sorted(self.selected_indices)
+                if not self._is_endpoint_locked(i)
             ]
             self.update()
             return
@@ -677,6 +888,7 @@ class GraphEditorWidget(QWidget):
         pos = event.position()
         mods = event.modifiers()
         plot = self._plot_rect()
+        self._cursor_screen = pos
 
         if plot.contains(pos):
             self._cursor_world = self.screen_to_world(pos)
@@ -722,8 +934,49 @@ class GraphEditorWidget(QWidget):
                 if mods & Qt.KeyboardModifier.ShiftModifier:
                     rel_y = 0.0  # Shift snaps tangent horizontal
                 self.curve.set_handle(idx, is_out, rel_x, rel_y)
+                hx = k.out_x if is_out else k.in_x
+                hy = k.out_y if is_out else k.in_y
+                ang = math.degrees(math.atan2(hy, hx))
+                hlen = math.hypot(hx, hy)
+                self._drag_tooltip = f"角度: {ang:+.1f}°  長さ: {hlen:.3f}"
                 self.curveChanged.emit()
                 self.update()
+            return
+
+        if self._mode == "scale_region" and self._active_scale_grip and self._scale_bounds and self._drag_scale_orig:
+            min_t, max_t, min_v, max_v = self._scale_bounds
+            wt, wv = self.screen_to_world(pos)
+            grip = self._active_scale_grip
+            scale_t = 1.0
+            scale_v = 1.0
+            pivot_t = min_t
+            pivot_v = min_v
+            if grip == "right" and (max_t - min_t) > 1e-4:
+                pivot_t = min_t
+                scale_t = max(0.05, (wt - pivot_t) / (max_t - min_t))
+            elif grip == "left" and (max_t - min_t) > 1e-4:
+                pivot_t = max_t
+                scale_t = max(0.05, (pivot_t - wt) / (max_t - min_t))
+            elif grip == "top" and (max_v - min_v) > 1e-4:
+                pivot_v = min_v
+                scale_v = max(0.05, (wv - pivot_v) / (max_v - min_v))
+            elif grip == "bottom" and (max_v - min_v) > 1e-4:
+                pivot_v = max_v
+                scale_v = max(0.05, (pivot_v - wv) / (max_v - min_v))
+
+            for idx, orig_k in self._drag_scale_orig:
+                if 0 <= idx < len(self.curve.keyframes):
+                    kf = self.curve.keyframes[idx]
+                    kf.time = pivot_t + (orig_k.time - pivot_t) * scale_t
+                    kf.value = pivot_v + (orig_k.value - pivot_v) * scale_v
+                    kf.in_x = orig_k.in_x * scale_t
+                    kf.out_x = orig_k.out_x * scale_t
+                    kf.in_y = orig_k.in_y * scale_v
+                    kf.out_y = orig_k.out_y * scale_v
+            self.curve.recompute_tangents()
+            self._drag_tooltip = f"スケール  時間: {scale_t:.2f}x  値: {scale_v:.2f}x"
+            self.curveChanged.emit()
+            self.update()
             return
 
         if self._mode == "drag_key" and self._drag_orig_keys:
@@ -780,6 +1033,13 @@ class GraphEditorWidget(QWidget):
                 ]
                 self.selectionChanged.emit(sorted(self.selected_indices))
 
+            if moved_objs:
+                k0 = moved_objs[0]
+                if self.display_as_frames:
+                    self._drag_tooltip = f"T: {k0.time:.3f} ({k0.time * self.display_total_frames:.1f}F)  V: {k0.value:.3f}"
+                else:
+                    self._drag_tooltip = f"T: {k0.time:.3f}  V: {k0.value:.3f}"
+
             self.curveChanged.emit()
             self.update()
             return
@@ -792,13 +1052,19 @@ class GraphEditorWidget(QWidget):
         # Idle hover feedback
         old_hk = self._hover_key
         old_hh = self._hover_handle
+        old_hg = self._hover_grip
         self._hover_handle = self._hit_test_handle(pos)
-        self._hover_key = None if self._hover_handle is not None else self._hit_test_key(pos)
-        if self._hover_handle is not None or self._hover_key is not None:
+        self._hover_grip = None if self._hover_handle is not None else self._hit_test_scale_grip(pos)
+        self._hover_key = None if (self._hover_handle is not None or self._hover_grip is not None) else self._hit_test_key(pos)
+        if self._hover_grip in ("left", "right"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif self._hover_grip in ("top", "bottom"):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif self._hover_handle is not None or self._hover_key is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
-        if old_hk != self._hover_key or old_hh != self._hover_handle or self._cursor_world is not None:
+        if old_hk != self._hover_key or old_hh != self._hover_handle or old_hg != self._hover_grip or self._cursor_world is not None:
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -811,9 +1077,17 @@ class GraphEditorWidget(QWidget):
             self._marquee_rect = None
             self.selectionChanged.emit(sorted(self.selected_indices))
 
+        if self._mode == "scale_region":
+            self.curve.sort_keyframes()
+            self.curve.recompute_tangents()
+
         self._mode = "none"
         self._active_handle = None
+        self._active_scale_grip = None
+        self._drag_scale_orig = []
+        self._scale_bounds = None
         self._drag_orig_keys = []
+        self._drag_tooltip = None
         self._axis_lock = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.update()
@@ -847,9 +1121,10 @@ class GraphEditorWidget(QWidget):
         elif key == Qt.Key.Key_A:
             self.frame_all(selected_only=False)
         elif key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            if self.selected_indices and len(self.curve.keyframes) > 2:
+            deletable = [i for i in sorted(self.selected_indices) if not self._is_endpoint_locked(i)]
+            if deletable and len(self.curve.keyframes) > 2:
                 self.aboutToModify.emit()
-                self.curve.delete_keyframes(sorted(self.selected_indices))
+                self.curve.delete_keyframes(deletable)
                 self.selected_indices.clear()
                 self.selectionChanged.emit([])
                 self.curveChanged.emit()
