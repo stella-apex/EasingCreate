@@ -1,0 +1,51 @@
+name: Test & Release EasingCreate
+
+on:
+  push:
+    branches: [ master, main ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run unit & GUI smoke tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tests/test_easing.py
+
+      - name: Build EasingCreate.exe
+        run: pyinstaller --noconfirm --clean EasingCreate.spec
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasingCreate-Windows-exe
+          path: dist/EasingCreate.exe
+
+      - name: Publish GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/EasingCreate.exe
+          generate_release_notes: true

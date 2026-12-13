@@ -9,8 +9,22 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from easing_tool.accel_generator import AccelMode, AccelPhaseMode, compute_accel_curve
-from easing_tool.cpp_exporter import ExportMode, export_curve_to_csv, export_curves_to_hpp, import_project_from_hpp
+from easing_tool.cpp_exporter import (
+    ExportMode,
+    export_curve_to_csv,
+    export_curve_to_unity_cs,
+    export_curve_to_unreal_json,
+    export_curves_to_hpp,
+    import_project_from_hpp,
+)
 from easing_tool.curve_model import EasingCurve, TangentType
+from easing_tool.curve_tools import (
+    blend_curves,
+    distribute_keyframes_evenly,
+    evaluate_expression_curve,
+    simplify_curve,
+    smooth_keyframes_values,
+)
 from easing_tool.presets import create_preset, get_preset_names
 from easing_tool.spring_generator import compute_spring_curve, curve_to_css_string, parse_css_cubic_bezier
 
@@ -185,6 +199,36 @@ def test_curve_transforms_and_exports() -> None:
     rep.align_keyframes_value([1, 2], 0.5)
     assert abs(rep.keyframes[1].value - 0.5) < 1e-6
 
+    # Simplify dense 134-key accel curve down to <=10 keys within tolerance
+    dense, _ = compute_accel_curve(total_frames=133, interval_frames=1, accel_percent=-20.0)
+    assert len(dense.keyframes) == 134
+    simp = simplify_curve(dense, tolerance=0.006, max_keys=10)
+    assert len(simp.keyframes) <= 10
+    assert abs(simp.evaluate(0.5) - dense.evaluate(0.5)) < 0.02
+
+    # Expression curve generator
+    expr_c, err = evaluate_expression_curve("1 - pow(1 - t, 3)")
+    assert err < 0.01
+    assert abs(expr_c.evaluate(0.5) - 0.875) < 0.02
+
+    # Blend two curves
+    b_c = blend_curves(create_preset("Linear"), create_preset("EaseOutBounce"), mode="mix", weight=0.5)
+    assert abs(b_c.evaluate(0.0) - 0.0) < 1e-3
+    assert abs(b_c.evaluate(1.0) - 1.0) < 1e-3
+
+    # Distribute & smooth
+    distribute_keyframes_evenly(rep, list(range(len(rep.keyframes))))
+    smooth_keyframes_values(rep, list(range(len(rep.keyframes))), strength=0.5)
+
+    # C++20 constexpr, Unity C#, Unreal JSON exports
+    hpp20 = export_curves_to_hpp([expr_c], cpp20_constexpr=True)
+    assert "constexpr float EvaluateBezier" in hpp20
+    assert "constexpr float Evaluate(CurveId id, float t)" in hpp20
+    cs = export_curve_to_unity_cs(expr_c)
+    assert "AnimationCurve" in cs and "new Keyframe(" in cs
+    ue = export_curve_to_unreal_json(expr_c)
+    assert '"FloatCurve"' in ue and '"ArriveTangent"' in ue
+
 
 def test_gui_offscreen_smoke() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -235,7 +279,20 @@ def test_gui_offscreen_smoke() -> None:
     win.act_lock_endpoints.setChecked(True)
     win.act_frame_ruler.setChecked(True)
     win.act_overlay.setChecked(True)
+    win.act_accel_curve.setChecked(True)
+    win.act_overshoot.setChecked(True)
     win.graph.repaint()
+
+    # Expression, Blend, Simplify, Distribute, Smooth, Themes, C++20
+    win._on_apply_expression()
+    win._on_add_expression_as_new()
+    win._on_create_blended_curve()
+    win._on_simplify_curve_now()
+    win.chk_cpp20_constexpr.setChecked(True)
+    assert "constexpr" in win._generate_hpp_code()
+    win._apply_theme("light", 10)
+    win._apply_theme("high_contrast", 9)
+    win._apply_theme("dark", 9)
 
     # Spring tab, preset search, copy/paste keys, batch ops, 2D & CompareAll dialogs
     win._on_apply_spring()

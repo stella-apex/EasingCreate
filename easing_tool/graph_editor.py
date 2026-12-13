@@ -80,6 +80,8 @@ class GraphEditorWidget(QWidget):
         self.display_as_frames: bool = False
         self.display_total_frames: int = 60
         self.show_velocity: bool = False
+        self.show_acceleration: bool = False
+        self.show_overshoot: bool = True
         self.show_all_handles: bool = False
         self.playhead_t: float = 0.0
         self.show_playhead: bool = True
@@ -295,11 +297,13 @@ class GraphEditorWidget(QWidget):
         if self.ghost_curve is not None:
             self._draw_ghost_curve(painter)
 
-        # 3. Optional Velocity Curve
+        # 3. Optional Velocity & Acceleration Curves
         if self.show_velocity:
             self._draw_velocity_curve(painter, plot)
+        if self.show_acceleration:
+            self._draw_acceleration_curve(painter, plot)
 
-        # 4. Main Easing Curve
+        # 4. Main Easing Curve (+ optional overshoot highlight)
         self._draw_curve(painter, plot)
 
         # 5. Playhead line
@@ -419,6 +423,34 @@ class GraphEditorWidget(QWidget):
         painter.setPen(pen)
         painter.drawPath(path)
 
+    def _draw_acceleration_curve(self, painter: QPainter, plot: QRectF) -> None:
+        if len(self.curve.keyframes) < 2:
+            return
+        t0 = self.curve.start_time
+        t1 = self.curve.end_time
+        span = max(t1 - t0, 1e-4)
+        steps = 180
+        eps = span / 400.0
+        vals: List[float] = []
+        for i in range(steps + 1):
+            t = t0 + span * (i / steps)
+            d1 = self.curve.evaluate_derivative(max(t0, t - eps))
+            d2 = self.curve.evaluate_derivative(min(t1, t + eps))
+            vals.append((d2 - d1) / max(2.0 * eps, 1e-5))
+        max_abs = max((abs(a) for a in vals), default=1.0)
+        scale = 0.45 / max(max_abs, 1.0)
+        path = QPainterPath()
+        for i, acc in enumerate(vals):
+            t = t0 + span * (i / steps)
+            pt = self.world_to_screen(t, 0.5 + acc * scale)
+            if i == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+        painter.setPen(QPen(QColor(179, 136, 255, 140), 1.3, Qt.PenStyle.DashDotLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
     def _draw_curve(self, painter: QPainter, plot: QRectF) -> None:
         kfs = self.curve.keyframes
         if len(kfs) < 2:
@@ -462,12 +494,34 @@ class GraphEditorWidget(QWidget):
 
             path = QPainterPath()
             path.moveTo(p0s)
+            over_pen = QPen(QColor("#ff5277"), 2.5)
+            prev_pt = p0s
+            prev_v = k0.value
             for s in range(1, samples + 1):
                 t = k0.time + dt * (s / samples)
                 v = self.curve.evaluate(t)
-                path.lineTo(self.world_to_screen(t, v))
+                cur_pt = self.world_to_screen(t, v)
+                path.lineTo(cur_pt)
+                if self.show_overshoot and (v < -1e-4 or v > 1.0001 or prev_v < -1e-4 or prev_v > 1.0001):
+                    painter.setPen(over_pen)
+                    painter.drawLine(prev_pt, cur_pt)
+                prev_pt = cur_pt
+                prev_v = v
             painter.setPen(curve_pen)
             painter.drawPath(path)
+            if self.show_overshoot:
+                # Re-stroke overshoot segments on top of main green curve
+                prev_pt = p0s
+                prev_v = k0.value
+                painter.setPen(over_pen)
+                for s in range(1, samples + 1):
+                    t = k0.time + dt * (s / samples)
+                    v = self.curve.evaluate(t)
+                    cur_pt = self.world_to_screen(t, v)
+                    if v < -1e-4 or v > 1.0001 or prev_v < -1e-4 or prev_v > 1.0001:
+                        painter.drawLine(prev_pt, cur_pt)
+                    prev_pt = cur_pt
+                    prev_v = v
 
     def _draw_playhead(self, painter: QPainter, plot: QRectF) -> None:
         x = self.world_to_screen(self.playhead_t, 0.0).x()

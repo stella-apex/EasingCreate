@@ -51,15 +51,30 @@ from PySide6.QtWidgets import (
 )
 
 from .accel_generator import AccelMode, AccelPhaseMode, compute_accel_curve
-from .cpp_exporter import ExportMode, export_curve_to_csv, export_curves_to_hpp, import_project_from_hpp
+from .cpp_exporter import (
+    ExportMode,
+    export_curve_to_csv,
+    export_curve_to_unity_cs,
+    export_curve_to_unreal_json,
+    export_curves_to_hpp,
+    import_project_from_hpp,
+)
 from .cpp_highlighter import CppSyntaxHighlighter
 from .curve_model import CurveProject, EasingCurve, Keyframe, TangentType
+from .curve_tools import (
+    blend_curves,
+    distribute_keyframes_evenly,
+    evaluate_expression_curve,
+    simplify_curve,
+    smooth_keyframes_values,
+)
 from .drag_spinbox import install_drag_scrubbing_recursive
 from .graph_editor import GraphEditorWidget
 from .motion_dialogs import CompareAllDialog, Motion2DDialog
 from .presets import create_preset, get_preset_names
 from .preview_widget import PreviewWidget
 from .spring_generator import compute_spring_curve, curve_to_css_string, parse_css_cubic_bezier
+from .themes import THEME_NAMES, get_stylesheet
 from .user_storage import (
     load_favorite_presets,
     load_user_settings,
@@ -248,6 +263,8 @@ class MainWindow(QMainWindow):
         self.recent_files: List[str] = []
         self._copied_keyframes: List[Keyframe] = []
         self.favorite_presets: List[EasingCurve] = load_favorite_presets()
+        self._current_theme: str = "dark"
+        self._current_font_size: int = 9
         self._dirty: bool = False
 
         self._undo_stack: List[Dict[str, Any]] = []
@@ -341,6 +358,14 @@ class MainWindow(QMainWindow):
         act_export_png.triggered.connect(self._on_export_png)
         file_menu.addAction(act_export_png)
 
+        act_export_unity = QAction("Unity AnimationCurve (.cs) を出力...", self)
+        act_export_unity.triggered.connect(self._on_export_unity_cs)
+        file_menu.addAction(act_export_unity)
+
+        act_export_ue = QAction("Unreal Engine UCurveFloat (.json) を出力...", self)
+        act_export_ue.triggered.connect(self._on_export_unreal_json)
+        file_menu.addAction(act_export_ue)
+
         file_menu.addSeparator()
         act_quit = QAction("終了(&X)", self)
         act_quit.triggered.connect(self.close)
@@ -396,6 +421,18 @@ class MainWindow(QMainWindow):
         act_norm_v.triggered.connect(self._on_normalize_values)
         edit_menu.addAction(act_norm_v)
 
+        act_simplify = QAction("カーブ自動簡略化（キー削減）...", self)
+        act_simplify.triggered.connect(self._on_simplify_curve_dialog)
+        edit_menu.addAction(act_simplify)
+
+        act_dist = QAction("選択キーを均等配置", self)
+        act_dist.triggered.connect(self._on_distribute_keys)
+        edit_menu.addAction(act_dist)
+
+        act_smooth = QAction("選択キーをスムージング（平滑化）", self)
+        act_smooth.triggered.connect(self._on_smooth_keys)
+        edit_menu.addAction(act_smooth)
+
         edit_menu.addSeparator()
         act_ghost_save = QAction("ゴースト比較: 現在カーブを保存", self)
         act_ghost_save.triggered.connect(self._on_save_ghost)
@@ -424,6 +461,29 @@ class MainWindow(QMainWindow):
         act_cmp_all = QAction("全カーブ一斉比較再生...", self)
         act_cmp_all.triggered.connect(self._on_open_compare_all)
         view_menu.addAction(act_cmp_all)
+
+        view_menu.addSeparator()
+        self.act_accel_curve = QAction("加速度（2階微分）グラフを表示", self)
+        self.act_accel_curve.setCheckable(True)
+        self.act_accel_curve.toggled.connect(self._on_toggle_acceleration)
+        view_menu.addAction(self.act_accel_curve)
+
+        self.act_overshoot = QAction("オーバーシュート領域（0〜1外）を強調表示", self)
+        self.act_overshoot.setCheckable(True)
+        self.act_overshoot.setChecked(True)
+        self.act_overshoot.toggled.connect(self._on_toggle_overshoot)
+        view_menu.addAction(self.act_overshoot)
+
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("テーマ")
+        for key, label in THEME_NAMES.items():
+            a = theme_menu.addAction(label)
+            a.triggered.connect(lambda _c=False, k=key: self._apply_theme(k, self._current_font_size))
+
+        font_menu = view_menu.addMenu("文字サイズ")
+        for sz in (8, 9, 10, 11, 12):
+            a = font_menu.addAction(f"{sz} pt" + ("（標準）" if sz == 9 else ""))
+            a.triggered.connect(lambda _c=False, s=sz: self._apply_theme(self._current_theme, s))
 
         # Help
         help_menu = mb.addMenu("ヘルプ(&H)")
@@ -691,12 +751,13 @@ class MainWindow(QMainWindow):
         vp.addWidget(self.preview)
         self.right_layout.addWidget(self.grp_prev)
 
-        # Tabs: Keyframe Inspector / Accel / Spring / C++ (.hpp) Export
+        # Tabs: Keyframe Inspector / Accel / Spring / Expr&Blend / C++ (.hpp) Export
         tabs = QTabWidget(panel)
-        tabs.addTab(self._build_inspector_tab(), "キー設定")
+        tabs.addTab(self._build_inspector_tab(), "キー")
         tabs.addTab(self._build_accel_tab(), "加減速")
-        tabs.addTab(self._build_spring_tab(), "スプリング")
-        tabs.addTab(self._build_export_tab(), "C++出力")
+        tabs.addTab(self._build_spring_tab(), "バネ")
+        tabs.addTab(self._build_tools_tab(), "数式・合成")
+        tabs.addTab(self._build_export_tab(), "出力")
         self.right_layout.addWidget(tabs, stretch=1)
 
         return panel
@@ -905,6 +966,94 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
         self._refresh_spring_info()
+        return w
+
+    def _build_tools_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # 1. Expression Generator
+        grp_expr = QGroupBox("数式からカーブ生成 (t ∈ [0, 1])", w)
+        ve = QVBoxLayout(grp_expr)
+        ve.setSpacing(5)
+        self.edit_expr = QLineEdit("1 - pow(1 - t, 3)")
+        self.edit_expr.setPlaceholderText("例: sin(t * pi * 0.5) / 1 - exp(-6*t)*cos(12*t)")
+        ve.addWidget(self.edit_expr)
+
+        ex_preset = QHBoxLayout()
+        for label, expr in [
+            ("SinOut", "sin(t * pi * 0.5)"),
+            ("Expo減衰", "1 - exp(-6 * t) * cos(12 * t)"),
+            ("S字", "smoothstep(0, 1, t)"),
+        ]:
+            b = QPushButton(label)
+            b.clicked.connect(lambda _c=False, ex=expr: self.edit_expr.setText(ex))
+            ex_preset.addWidget(b)
+        ve.addLayout(ex_preset)
+
+        ex_btns = QHBoxLayout()
+        b_ex_apply = QPushButton("現在カーブへ適用")
+        b_ex_apply.setObjectName("primaryBtn")
+        b_ex_apply.clicked.connect(self._on_apply_expression)
+        b_ex_new = QPushButton("新規追加")
+        b_ex_new.clicked.connect(self._on_add_expression_as_new)
+        ex_btns.addWidget(b_ex_apply)
+        ex_btns.addWidget(b_ex_new)
+        ve.addLayout(ex_btns)
+        layout.addWidget(grp_expr)
+
+        # 2. Curve Blend / Combine
+        grp_blend = QGroupBox("2カーブ合成（ブレンド / 乗算 / 加算）", w)
+        fb = QFormLayout(grp_blend)
+        fb.setSpacing(5)
+        self.combo_blend_a = QComboBox()
+        self.combo_blend_b = QComboBox()
+        fb.addRow("カーブ A:", self.combo_blend_a)
+        fb.addRow("カーブ B:", self.combo_blend_b)
+
+        self.combo_blend_mode = QComboBox()
+        self.combo_blend_mode.addItem("ブレンド (Mix)", "mix")
+        self.combo_blend_mode.addItem("乗算 (A × B)", "multiply")
+        self.combo_blend_mode.addItem("加算 (A + w·B)", "add")
+        self.combo_blend_mode.addItem("最大 (Max)", "max")
+        self.combo_blend_mode.addItem("最小 (Min)", "min")
+        fb.addRow("合成方式:", self.combo_blend_mode)
+
+        self.spin_blend_weight = QDoubleSpinBox()
+        self.spin_blend_weight.setRange(0.0, 2.0)
+        self.spin_blend_weight.setSingleStep(0.05)
+        self.spin_blend_weight.setValue(0.5)
+        fb.addRow("比率 (Weight):", self.spin_blend_weight)
+
+        btn_blend = QPushButton("合成カーブを新規作成")
+        btn_blend.clicked.connect(self._on_create_blended_curve)
+        fb.addRow(btn_blend)
+        layout.addWidget(grp_blend)
+
+        # 3. Auto Simplification (Key Reduction)
+        grp_simp = QGroupBox("カーブ自動簡略化（キー削減・ベジェ最適化）", w)
+        fs = QFormLayout(grp_simp)
+        fs.setSpacing(5)
+        self.spin_simp_tol = QDoubleSpinBox()
+        self.spin_simp_tol.setRange(0.0005, 0.1)
+        self.spin_simp_tol.setDecimals(4)
+        self.spin_simp_tol.setSingleStep(0.001)
+        self.spin_simp_tol.setValue(0.005)
+        fs.addRow("許容誤差:", self.spin_simp_tol)
+
+        self.spin_simp_max = QSpinBox()
+        self.spin_simp_max.setRange(2, 32)
+        self.spin_simp_max.setValue(8)
+        fs.addRow("最大キー数:", self.spin_simp_max)
+
+        btn_simp = QPushButton("現在のカーブを簡略化")
+        btn_simp.clicked.connect(self._on_simplify_curve_now)
+        fs.addRow(btn_simp)
+        layout.addWidget(grp_simp)
+
+        layout.addStretch()
         return w
 
     def _build_accel_tab(self) -> QWidget:
@@ -1122,6 +1271,11 @@ class MainWindow(QMainWindow):
         self.chk_enum_dispatch.toggled.connect(self._refresh_cpp_preview)
         layout.addWidget(self.chk_enum_dispatch)
 
+        self.chk_cpp20_constexpr = QCheckBox("C++20 constexpr 評価対応で出力")
+        self.chk_cpp20_constexpr.setChecked(False)
+        self.chk_cpp20_constexpr.toggled.connect(self._refresh_cpp_preview)
+        layout.addWidget(self.chk_cpp20_constexpr)
+
         self.chk_embed_meta = QCheckBox(".hpp に再編集用JSONメタデータを埋め込む")
         self.chk_embed_meta.setChecked(True)
         self.chk_embed_meta.toggled.connect(self._refresh_cpp_preview)
@@ -1240,6 +1394,9 @@ class MainWindow(QMainWindow):
                 "snap_step_idx": self.combo_snap_step.currentIndex(),
                 "frame_ruler": self.act_frame_ruler.isChecked(),
                 "recent_files": self.recent_files[:10],
+                "theme": self._current_theme,
+                "font_size": self._current_font_size,
+                "cpp20_constexpr": self.chk_cpp20_constexpr.isChecked(),
             }
         )
 
@@ -1251,6 +1408,13 @@ class MainWindow(QMainWindow):
         if isinstance(s.get("recent_files"), list):
             self.recent_files = [str(p) for p in s["recent_files"] if isinstance(p, str)][:10]
         self._refresh_recent_menu()
+        if isinstance(s.get("theme"), str) and s["theme"] in THEME_NAMES:
+            self._current_theme = s["theme"]
+        if isinstance(s.get("font_size"), int) and 8 <= s["font_size"] <= 14:
+            self._current_font_size = s["font_size"]
+        self._apply_theme(self._current_theme, self._current_font_size)
+        if isinstance(s.get("cpp20_constexpr"), bool):
+            self.chk_cpp20_constexpr.setChecked(s["cpp20_constexpr"])
         w = s.get("width")
         h = s.get("height")
         if isinstance(w, int) and isinstance(h, int) and w >= 700 and h >= 500:
@@ -1436,6 +1600,7 @@ class MainWindow(QMainWindow):
             self.list_curves.setCurrentRow(self.active_curve_idx)
         self.list_curves.blockSignals(False)
         self._refresh_overlay_curves()
+        self._refresh_blend_combos()
 
     def _on_curves_reordered(self, *_args) -> None:
         """Sync self.project.curves order after user drags items in list_curves."""
@@ -2261,7 +2426,145 @@ class MainWindow(QMainWindow):
             embed_metadata=self.chk_embed_meta.isChecked(),
             scalar_type=scalar,
             emit_enum_dispatch=self.chk_enum_dispatch.isChecked(),
+            cpp20_constexpr=self.chk_cpp20_constexpr.isChecked(),
         )
+
+    def _apply_theme(self, theme: str, font_size: int) -> None:
+        self._current_theme = theme if theme in THEME_NAMES else "dark"
+        self._current_font_size = max(8, min(14, int(font_size)))
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_stylesheet(self._current_theme, self._current_font_size))
+
+    def _on_toggle_acceleration(self, checked: bool) -> None:
+        self.graph.show_acceleration = checked
+        self.graph.update()
+
+    def _on_toggle_overshoot(self, checked: bool) -> None:
+        self.graph.show_overshoot = checked
+        self.graph.update()
+
+    def _refresh_blend_combos(self) -> None:
+        if not hasattr(self, "combo_blend_a"):
+            return
+        cur_a = self.combo_blend_a.currentIndex()
+        cur_b = self.combo_blend_b.currentIndex()
+        self.combo_blend_a.clear()
+        self.combo_blend_b.clear()
+        for c in self.project.curves:
+            self.combo_blend_a.addItem(c.name)
+            self.combo_blend_b.addItem(c.name)
+        if self.project.curves:
+            self.combo_blend_a.setCurrentIndex(max(0, min(cur_a, len(self.project.curves) - 1)))
+            default_b = 1 if len(self.project.curves) >= 2 else 0
+            self.combo_blend_b.setCurrentIndex(max(0, min(cur_b if cur_b >= 0 else default_b, len(self.project.curves) - 1)))
+
+    def _on_apply_expression(self) -> None:
+        try:
+            c, err = evaluate_expression_curve(self.edit_expr.text(), curve_name=self.active_curve.name)
+        except Exception as exc:
+            QMessageBox.warning(self, "数式エラー", str(exc))
+            return
+        self._push_undo()
+        self.project.curves[self.active_curve_idx] = c
+        self._select_curve(self.active_curve_idx, frame=True)
+        self.statusBar().showMessage(f"数式からカーブを生成しました（キー数: {len(c.keyframes)}, 最大誤差: {err:.4f}）", 3500)
+
+    def _on_add_expression_as_new(self) -> None:
+        try:
+            name = f"EaseExpr{len(self.project.curves) + 1}"
+            c, err = evaluate_expression_curve(self.edit_expr.text(), curve_name=name)
+        except Exception as exc:
+            QMessageBox.warning(self, "数式エラー", str(exc))
+            return
+        self._push_undo()
+        self.project.curves.append(c)
+        self._refresh_curve_list()
+        self._select_curve(len(self.project.curves) - 1, frame=True)
+        self.statusBar().showMessage(f"数式カーブ '{name}' を追加しました（最大誤差: {err:.4f}）", 3500)
+
+    def _on_create_blended_curve(self) -> None:
+        if not self.project.curves:
+            return
+        ia = max(0, min(self.combo_blend_a.currentIndex(), len(self.project.curves) - 1))
+        ib = max(0, min(self.combo_blend_b.currentIndex(), len(self.project.curves) - 1))
+        ca = self.project.curves[ia]
+        cb = self.project.curves[ib]
+        mode = str(self.combo_blend_mode.currentData() or "mix")
+        w = self.spin_blend_weight.value()
+        name = f"Blend_{ca.name}_{cb.name}"
+        self._push_undo()
+        blended = blend_curves(ca, cb, mode=mode, weight=w, curve_name=name)
+        self.project.curves.append(blended)
+        self._refresh_curve_list()
+        self._select_curve(len(self.project.curves) - 1, frame=True)
+        self.statusBar().showMessage(f"合成カーブ '{name}' を作成しました", 3000)
+
+    def _on_simplify_curve_now(self) -> None:
+        before = len(self.active_curve.keyframes)
+        if before <= 2:
+            self.statusBar().showMessage("キー数が2以下のため簡略化できません", 2000)
+            return
+        self._push_undo()
+        simplified = simplify_curve(
+            self.active_curve,
+            tolerance=self.spin_simp_tol.value(),
+            max_keys=self.spin_simp_max.value(),
+        )
+        self.project.curves[self.active_curve_idx] = simplified
+        self._select_curve(self.active_curve_idx, frame=False)
+        self.statusBar().showMessage(f"カーブを簡略化しました: {before}キー → {len(simplified.keyframes)}キー", 3500)
+
+    def _on_simplify_curve_dialog(self) -> None:
+        tol, ok = QInputDialog.getDouble(self, "カーブ自動簡略化", "許容誤差 (小さいほど高精度):", self.spin_simp_tol.value(), 0.0005, 0.1, 4)
+        if not ok:
+            return
+        self.spin_simp_tol.setValue(tol)
+        self._on_simplify_curve_now()
+
+    def _on_distribute_keys(self) -> None:
+        sel = sorted(i for i in self.graph.selected_indices if 0 <= i < len(self.active_curve.keyframes))
+        if len(sel) < 3:
+            self.statusBar().showMessage("均等配置には3個以上のキーを選択してください", 2500)
+            return
+        self._push_undo()
+        distribute_keyframes_evenly(self.active_curve, sel)
+        self._on_curve_changed()
+        self.graph.update()
+        self.statusBar().showMessage(f"{len(sel)} 個のキーを均等配置しました", 2500)
+
+    def _on_smooth_keys(self) -> None:
+        sel = sorted(i for i in self.graph.selected_indices if 0 <= i < len(self.active_curve.keyframes))
+        if len(sel) < 3:
+            self.statusBar().showMessage("スムージングには3個以上のキーを選択してください", 2500)
+            return
+        self._push_undo()
+        smooth_keyframes_values(self.active_curve, sel, strength=0.5)
+        self._on_curve_changed()
+        self.graph.update()
+        self.statusBar().showMessage(f"{len(sel)} 個のキーをスムージングしました", 2500)
+
+    def _on_export_unity_cs(self) -> None:
+        default_name = f"{self.active_curve.name}Curve.cs"
+        path, _ = QFileDialog.getSaveFileName(self, "Unity AnimationCurve (.cs) を出力", default_name, "C# ファイル (*.cs)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(export_curve_to_unity_cs(self.active_curve), encoding="utf-8")
+            self.statusBar().showMessage(f"Unity C# を出力しました: {path}", 4000)
+        except Exception as exc:
+            QMessageBox.critical(self, "出力エラー", str(exc))
+
+    def _on_export_unreal_json(self) -> None:
+        default_name = f"{self.active_curve.name}_UCurveFloat.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Unreal UCurveFloat (.json) を出力", default_name, "JSON ファイル (*.json)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(export_curve_to_unreal_json(self.active_curve), encoding="utf-8")
+            self.statusBar().showMessage(f"Unreal JSON を出力しました: {path}", 4000)
+        except Exception as exc:
+            QMessageBox.critical(self, "出力エラー", str(exc))
 
     def _on_export_csv(self) -> None:
         default_name = f"{self.active_curve.name}.csv"
