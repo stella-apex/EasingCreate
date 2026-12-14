@@ -99,4 +99,4 @@ python -m venv .venv
 
 ## ライセンス
 
-[LICENSE](LICENSE)（MIT No Attribution / Copyright 2026 Spica Tools）
+[LICENSE](LICENSE)（MIT No Attribution / Copyright 2026 stella-apex）
