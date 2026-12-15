@@ -70,6 +70,7 @@ from .curve_tools import (
 )
 from .drag_spinbox import install_drag_scrubbing_recursive
 from .graph_editor import GraphEditorWidget
+from .lua_exporter import export_curves_to_lua, import_project_from_lua
 from .motion_dialogs import CompareAllDialog, Motion2DDialog
 from .presets import create_preset, get_preset_names
 from .preview_widget import PreviewWidget
@@ -337,6 +338,10 @@ class MainWindow(QMainWindow):
         act_import_hpp.triggered.connect(self._on_import_hpp)
         file_menu.addAction(act_import_hpp)
 
+        act_import_lua = QAction(".lua から読み込み...", self)
+        act_import_lua.triggered.connect(self._on_import_lua)
+        file_menu.addAction(act_import_lua)
+
         act_import_css = QAction("CSS cubic-bezier(...) を取り込み...", self)
         act_import_css.triggered.connect(self._on_import_css)
         file_menu.addAction(act_import_css)
@@ -349,6 +354,10 @@ class MainWindow(QMainWindow):
         act_export_hpp.setShortcut(QKeySequence("Ctrl+E"))
         act_export_hpp.triggered.connect(self._on_export_hpp)
         file_menu.addAction(act_export_hpp)
+
+        act_export_lua = QAction("Lua (.lua) を出力...", self)
+        act_export_lua.triggered.connect(self._on_export_lua)
+        file_menu.addAction(act_export_lua)
 
         act_export_csv = QAction("CSV 数値テーブルを出力...", self)
         act_export_csv.triggered.connect(self._on_export_csv)
@@ -1234,9 +1243,15 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.setSpacing(5)
 
+        self.combo_export_lang = QComboBox()
+        self.combo_export_lang.addItem("C++ (.hpp)", "cpp")
+        self.combo_export_lang.addItem("Lua (.lua)", "lua")
+        self.combo_export_lang.currentIndexChanged.connect(self._on_export_lang_changed)
+        form.addRow("出力言語:", self.combo_export_lang)
+
         self.edit_namespace = QLineEdit("Easing")
         self.edit_namespace.textChanged.connect(self._refresh_cpp_preview)
-        form.addRow("名前空間:", self.edit_namespace)
+        form.addRow("名前空間 / モジュール:", self.edit_namespace)
 
         self.combo_scope = QComboBox()
         self.combo_scope.addItem("プロジェクト内の全カーブ", "all")
@@ -1276,15 +1291,15 @@ class MainWindow(QMainWindow):
         self.chk_cpp20_constexpr.toggled.connect(self._refresh_cpp_preview)
         layout.addWidget(self.chk_cpp20_constexpr)
 
-        self.chk_embed_meta = QCheckBox(".hpp に再編集用JSONメタデータを埋め込む")
+        self.chk_embed_meta = QCheckBox("再編集用JSONメタデータを埋め込む (.hpp / .lua)")
         self.chk_embed_meta.setChecked(True)
         self.chk_embed_meta.toggled.connect(self._refresh_cpp_preview)
         layout.addWidget(self.chk_embed_meta)
 
-        # Linked auto-export .hpp row
+        # Linked auto-export .hpp / .lua row
         link_row = QHBoxLayout()
         self.chk_link_hpp = QCheckBox("自動リンク出力:")
-        self.chk_link_hpp.setToolTip("指定先の .hpp を編集・保存時に自動で上書き更新します")
+        self.chk_link_hpp.setToolTip("指定先の .hpp / .lua を編集・保存時に自動で上書き更新します")
         self.lbl_link_hpp = QLabel("(未設定)")
         self.lbl_link_hpp.setStyleSheet("color: #8f9aa8;")
         btn_set_link = QPushButton("出力先...")
@@ -1305,9 +1320,9 @@ class MainWindow(QMainWindow):
         btn_row = QHBoxLayout()
         btn_copy = QPushButton("コピー")
         btn_copy.clicked.connect(self._on_copy_hpp)
-        btn_export = QPushButton(".hpp 出力...")
-        btn_export.setObjectName("primaryBtn")
-        btn_export.clicked.connect(self._on_export_hpp)
+        self.btn_export_code = QPushButton(".hpp 出力...")
+        self.btn_export_code.setObjectName("primaryBtn")
+        self.btn_export_code.clicked.connect(self._on_export_active_lang)
         btn_css = QPushButton("CSS")
         btn_css.setToolTip("CSS cubic-bezier(...) / linear(...) をクリップボードにコピー")
         btn_css.clicked.connect(self._on_copy_css)
@@ -1318,7 +1333,7 @@ class MainWindow(QMainWindow):
         btn_png.setToolTip("グラフ画像を PNG として保存")
         btn_png.clicked.connect(self._on_export_png)
         btn_row.addWidget(btn_copy)
-        btn_row.addWidget(btn_export)
+        btn_row.addWidget(self.btn_export_code)
         btn_row.addWidget(btn_css)
         btn_row.addWidget(btn_csv)
         btn_row.addWidget(btn_png)
@@ -1397,6 +1412,7 @@ class MainWindow(QMainWindow):
                 "theme": self._current_theme,
                 "font_size": self._current_font_size,
                 "cpp20_constexpr": self.chk_cpp20_constexpr.isChecked(),
+                "export_lang": self.combo_export_lang.currentData(),
             }
         )
 
@@ -1415,6 +1431,10 @@ class MainWindow(QMainWindow):
         self._apply_theme(self._current_theme, self._current_font_size)
         if isinstance(s.get("cpp20_constexpr"), bool):
             self.chk_cpp20_constexpr.setChecked(s["cpp20_constexpr"])
+        if s.get("export_lang") in ("cpp", "lua"):
+            l_idx = self.combo_export_lang.findData(s["export_lang"])
+            if l_idx >= 0:
+                self.combo_export_lang.setCurrentIndex(l_idx)
         w = s.get("width")
         h = s.get("height")
         if isinstance(w, int) and isinstance(h, int) and w >= 700 and h >= 500:
@@ -1449,7 +1469,7 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (".json", ".hpp", ".h"):
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (".json", ".hpp", ".h", ".lua"):
                     event.acceptProposedAction()
                     return
         event.ignore()
@@ -1467,6 +1487,10 @@ class MainWindow(QMainWindow):
             if ext in (".hpp", ".h"):
                 if self._confirm_discard_unsaved():
                     self._load_hpp_file(path)
+                return
+            if ext == ".lua":
+                if self._confirm_discard_unsaved():
+                    self._load_lua_file(path)
                 return
 
     def _on_space_play_toggle(self) -> None:
@@ -2347,8 +2371,10 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _on_choose_linked_hpp(self) -> None:
-        default_name = str(self.linked_hpp_path) if self.linked_hpp_path else "EasingCurves.hpp"
-        path, _ = QFileDialog.getSaveFileName(self, "自動リンク出力先 (.hpp)", default_name, "C++ ヘッダ (*.hpp *.h)")
+        is_lua = self.combo_export_lang.currentData() == "lua"
+        default_name = str(self.linked_hpp_path) if self.linked_hpp_path else ("EasingCurves.lua" if is_lua else "EasingCurves.hpp")
+        filt = "Lua スクリプト (*.lua);;C++ ヘッダ (*.hpp *.h)" if is_lua else "C++ ヘッダ (*.hpp *.h);;Lua スクリプト (*.lua)"
+        path, _ = QFileDialog.getSaveFileName(self, "自動リンク出力先 (.hpp / .lua)", default_name, filt)
         if not path:
             return
         self.linked_hpp_path = Path(path)
@@ -2364,7 +2390,11 @@ class MainWindow(QMainWindow):
             and self.chk_link_hpp.isChecked()
         ):
             try:
-                self.linked_hpp_path.write_text(self._generate_hpp_code(), encoding="utf-8")
+                if self.linked_hpp_path.suffix.lower() == ".lua":
+                    code = self._generate_lua_code()
+                else:
+                    code = self._generate_hpp_code()
+                self.linked_hpp_path.write_text(code, encoding="utf-8")
             except Exception:
                 pass
 
@@ -2397,8 +2427,11 @@ class MainWindow(QMainWindow):
             return
         if not self._confirm_discard_unsaved():
             return
-        if path.suffix.lower() == ".json":
+        ext = path.suffix.lower()
+        if ext == ".json":
             self._load_json_file(path)
+        elif ext == ".lua":
+            self._load_lua_file(path)
         else:
             self._load_hpp_file(path)
 
@@ -2592,15 +2625,93 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "画像保存エラー", str(exc))
 
+    def _on_export_lang_changed(self) -> None:
+        is_cpp = self.combo_export_lang.currentData() != "lua"
+        self.combo_scalar.setEnabled(is_cpp)
+        self.chk_enum_dispatch.setEnabled(is_cpp)
+        self.chk_cpp20_constexpr.setEnabled(is_cpp)
+        self.btn_export_code.setText(".hpp 出力..." if is_cpp else ".lua 出力...")
+        self._refresh_cpp_preview()
+
+    def _generate_lua_code(self) -> str:
+        scope = self.combo_scope.currentData()
+        curves = self.project.curves if scope == "all" else [self.active_curve]
+        mode = self.combo_mode.currentData()
+        if not isinstance(mode, ExportMode):
+            mode = ExportMode.BOTH
+        return export_curves_to_lua(
+            curves=curves,
+            module_name=self.edit_namespace.text() or "Easing",
+            mode=mode,
+            lut_samples=self.spin_lut_samples.value(),
+            embed_metadata=self.chk_embed_meta.isChecked(),
+        )
+
+    def _generate_active_lang_code(self) -> str:
+        if getattr(self, "combo_export_lang", None) is not None and self.combo_export_lang.currentData() == "lua":
+            return self._generate_lua_code()
+        return self._generate_hpp_code()
+
     def _refresh_cpp_preview(self) -> None:
-        code = self._generate_hpp_code()
+        code = self._generate_active_lang_code()
         scroll = self.txt_cpp_preview.verticalScrollBar().value()
         self.txt_cpp_preview.setPlainText(code)
         self.txt_cpp_preview.verticalScrollBar().setValue(scroll)
 
     def _on_copy_hpp(self) -> None:
-        QApplication.clipboard().setText(self._generate_hpp_code())
-        self.statusBar().showMessage("C++ (.hpp) コードをクリップボードにコピーしました", 2500)
+        is_lua = self.combo_export_lang.currentData() == "lua"
+        QApplication.clipboard().setText(self._generate_active_lang_code())
+        label = "Lua (.lua)" if is_lua else "C++ (.hpp)"
+        self.statusBar().showMessage(f"{label} コードをクリップボードにコピーしました", 2500)
+
+    def _on_export_active_lang(self) -> None:
+        if self.combo_export_lang.currentData() == "lua":
+            self._on_export_lua()
+        else:
+            self._on_export_hpp()
+
+    def _on_export_lua(self) -> None:
+        default_name = f"{self.active_curve.name}.lua" if self.combo_scope.currentData() == "active" else "EasingCurves.lua"
+        path, _ = QFileDialog.getSaveFileName(self, "Lua スクリプトを出力", default_name, "Lua スクリプト (*.lua)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(self._generate_lua_code(), encoding="utf-8")
+            if self.chk_embed_meta.isChecked() and self.combo_scope.currentData() == "all":
+                self._set_dirty(False)
+            self.statusBar().showMessage(f"出力しました: {path}", 4000)
+        except Exception as exc:
+            QMessageBox.critical(self, "出力エラー", str(exc))
+
+    def _load_lua_file(self, path: Path) -> None:
+        try:
+            text = path.read_text(encoding="utf-8")
+            proj = import_project_from_lua(text)
+            if proj is None:
+                QMessageBox.warning(
+                    self,
+                    "読み込み失敗",
+                    "この .lua ファイルには EasingCreate のメタデータが含まれていません。\n出力時に「再編集用JSONメタデータを埋め込む」が有効になっている必要があります。",
+                )
+                return
+            self._push_undo()
+            self.project = proj
+            self.current_project_path = None
+            self._refresh_curve_list()
+            self._select_curve(0, frame=True)
+            self._set_dirty(False)
+            self._add_recent_file(path)
+            self.statusBar().showMessage(f"読み込みました: {path}", 4000)
+        except Exception as exc:
+            QMessageBox.critical(self, "読み込みエラー", str(exc))
+
+    def _on_import_lua(self) -> None:
+        if not self._confirm_discard_unsaved():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Lua スクリプト (.lua) から読み込み", "", "Lua スクリプト (*.lua)")
+        if not path:
+            return
+        self._load_lua_file(Path(path))
 
     def _on_export_hpp(self) -> None:
         default_name = f"{self.active_curve.name}.hpp" if self.combo_scope.currentData() == "active" else "EasingCurves.hpp"

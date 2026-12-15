@@ -24,11 +24,13 @@ class CppSyntaxHighlighter(QSyntaxHighlighter):
         fmt_pre = _fmt("#c586c0")
         self._rules.append((QRegularExpression(r"^\s*#\w+.*"), fmt_pre))
 
-        # Keywords
+        # Keywords (C++ & Lua)
         kw_list = [
             "namespace", "struct", "enum", "class", "inline", "constexpr",
-            "const", "return", "if", "else", "for", "while", "switch",
-            "case", "default", "break", "noexcept", "true", "false", "static_cast",
+            "const", "return", "if", "else", "elseif", "then", "end", "do",
+            "for", "while", "switch", "case", "default", "break", "noexcept",
+            "true", "false", "nil", "local", "function", "and", "or", "not",
+            "static_cast",
         ]
         fmt_kw = _fmt("#569cd6", bold=True)
         for kw in kw_list:
@@ -44,9 +46,10 @@ class CppSyntaxHighlighter(QSyntaxHighlighter):
         fmt_num = _fmt("#b5cea8")
         self._rules.append((QRegularExpression(r"\b-?\d+(\.\d+)?([eE][+-]?\d+)?f?\b"), fmt_num))
 
-        # Single-line comments
+        # Single-line comments (C++ // and Lua --)
         fmt_cmt = _fmt("#6a9955")
         self._rules.append((QRegularExpression(r"//[^\n]*"), fmt_cmt))
+        self._rules.append((QRegularExpression(r"--[^\n]*"), fmt_cmt))
 
         # Block comments
         self._block_fmt = _fmt("#6a9955")

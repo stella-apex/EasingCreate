@@ -28,9 +28,10 @@ Maya の Graph Editor 風の GUI でマルチポイント・ベジェ曲線の�
 - **プリセット & プロジェクト管理**
   - 19種類の標準プリセット（**ミニ波形サムネイル＋検索フィルタ**）＋**お気に入りプリセット登録（★）**、**カーブのドラッグ並び替え**
   - `.json` / `.hpp` の**ドラッグ＆ドロップ読み込み**、**最近開いたファイル履歴**、未保存警告、**前回設定の自動記憶**、操作ガイド (`F1`)
-- **C++17 / C++20 `.hpp`・Unity・Unreal・CSS・CSV・PNG 出力**
-  - 外部依存ゼロ、`float` / `double` 切替、**C++20 `constexpr` 評価モード**、**`enum class CurveId` + `Evaluate(id, t)` ディスパッチ生成**、シンタックスハイライト、**リンク先 `.hpp` 自動上書き出力**
-  - **ベジェ厳密評価 (`EvaluateBezier`)** と **LUT 配列 (`EvaluateLUT`)** の両方または片方を選択出力、`.hpp` からの再インポート対応
+- **C++17 / C++20 `.hpp`・Lua `.lua`・Unity・Unreal・CSS・CSV・PNG 出力**
+  - **C++**: 外部依存ゼロ、`float` / `double` 切替、**C++20 `constexpr` 評価モード**、**`enum class CurveId` + `Evaluate(id, t)` ディスパッチ生成**
+  - **Lua**: Lua 5.1〜5.4 / LuaJIT 互換の単体モジュール (`.lua`) を出力（`require("EasingCurves")` で即利用、Exact Bezier / LUT / 名前指定 `Evaluate(name, t)` / 再インポート対応）
+  - **ベジェ厳密評価** と **LUT 配列** の両方または片方を選択出力、`.hpp` / `.lua` からの再インポート・リンク先自動上書き出力対応
   - **Unity `AnimationCurve` (.cs)**、**Unreal Engine `UCurveFloat` (.json)**、**CSS `cubic-bezier(...)` 取込／コピー**、**CSV 数値テーブル**、**PNG グラフ画像** 出力に対応
 
 ---
@@ -51,6 +52,15 @@ void Update(float t) {
     // 超高速な LUT 参照（線形補間付き）
     float v2 = Easing::EaseInOutLUT(t);
 }
+```
+
+### 3. 出力した `.lua` を Lua で使う例
+```lua
+local Easing = require("EasingCurves")
+
+local v1 = Easing.EaseInOut(t)            -- 厳密な3次ベジェ評価
+local v2 = Easing.EaseInOutLUT(t)         -- 高速 LUT 参照（線形補間付き）
+local v3 = Easing.Evaluate("EaseInOut", t) -- 名前指定呼び出し
 ```
 
 ### 基本操作ショートカット

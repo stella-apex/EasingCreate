@@ -25,6 +25,7 @@ from easing_tool.curve_tools import (
     simplify_curve,
     smooth_keyframes_values,
 )
+from easing_tool.lua_exporter import export_curves_to_lua, import_project_from_lua
 from easing_tool.presets import create_preset, get_preset_names
 from easing_tool.spring_generator import compute_spring_curve, curve_to_css_string, parse_css_cubic_bezier
 
@@ -229,6 +230,16 @@ def test_curve_transforms_and_exports() -> None:
     ue = export_curve_to_unreal_json(expr_c)
     assert '"FloatCurve"' in ue and '"ArriveTangent"' in ue
 
+    # Lua (.lua) export & metadata roundtrip re-import
+    lua_code = export_curves_to_lua([expr_c, b_c], module_name="GameEase", mode=ExportMode.BOTH, lut_samples=32, embed_metadata=True)
+    assert "local GameEase = {}" in lua_code
+    assert "function GameEase.Evaluate(name, t)" in lua_code
+    assert "evaluate_bezier" in lua_code and "evaluate_lut" in lua_code
+    assert "return GameEase" in lua_code
+    lua_proj = import_project_from_lua(lua_code)
+    assert lua_proj is not None and len(lua_proj.curves) == 2
+    assert abs(lua_proj.curves[0].evaluate(0.5) - expr_c.evaluate(0.5)) < 1e-4
+
 
 def test_gui_offscreen_smoke() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -290,6 +301,10 @@ def test_gui_offscreen_smoke() -> None:
     win._on_simplify_curve_now()
     win.chk_cpp20_constexpr.setChecked(True)
     assert "constexpr" in win._generate_hpp_code()
+    win.combo_export_lang.setCurrentIndex(1)  # Lua
+    assert "return " in win.txt_cpp_preview.toPlainText()
+    assert win.btn_export_code.text() == ".lua 出力..."
+    win.combo_export_lang.setCurrentIndex(0)  # back to C++
     win._apply_theme("light", 10)
     win._apply_theme("high_contrast", 9)
     win._apply_theme("dark", 9)
